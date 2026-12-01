@@ -2,23 +2,35 @@ package service;
 
 import dao.BookingDAO;
 import dao.ParkingBayDAO;
+import dsa.BookingIntervalTree;
+import dsa.BookingIntervalTree.Interval;
+import dsa.CustomHashMap;
+import dsa.SlotMinHeap;
 import model.Booking;
+import model.ParkingBay;
 
-import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.sql.SQLException;
 import java.sql.Timestamp;
-import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
+import java.util.Comparator;
+import java.time.Instant;
+import dsa.SortingAlgorithms;
 
 public class BookingService {
+    public record BayAvailability(ParkingBay bay, boolean overlaps, boolean compatible) {
+        public boolean canBook() {
+            return compatible && !overlaps && !"MAINTENANCE".equals(bay.getBayStatus());
+        }
+    }
+
+    public record Availability(List<BayAvailability> bays, Optional<ParkingBay> suggestedBay) {}
 
     private final BookingDAO bookingDAO;
-    private final ParkingBayDAO parkingBayDAO;
 
     public BookingService() {
         this.bookingDAO = new BookingDAO();
-        this.parkingBayDAO = new ParkingBayDAO();
     }
 
     // 1. VALIDATE BOOKING
@@ -64,44 +76,6 @@ public class BookingService {
         }
     }
 
-    // 2. CALCULATE BOOKING AMOUNT
-    public BigDecimal calculateAmount(
-            Timestamp startTime,
-            Timestamp endTime,
-            BigDecimal hourlyRate) {
-
-        if (startTime == null || endTime == null) {
-            throw new IllegalArgumentException(
-                    "Booking time cannot be null.");
-        }
-
-        if (!endTime.after(startTime)) {
-            throw new IllegalArgumentException(
-                    "Invalid booking time.");
-        }
-
-        if (hourlyRate == null
-                || hourlyRate.compareTo(BigDecimal.ZERO) < 0) {
-            throw new IllegalArgumentException(
-                    "Invalid hourly rate.");
-        }
-
-        long minutes = Duration.between(
-                startTime.toLocalDateTime(),
-                endTime.toLocalDateTime()
-        ).toMinutes();
-
-        BigDecimal hours = BigDecimal.valueOf(minutes)
-                .divide(
-                        BigDecimal.valueOf(60),
-                        4,
-                        RoundingMode.HALF_UP
-                );
-
-        return hours.multiply(hourlyRate)
-                .setScale(2, RoundingMode.HALF_UP);
-    }
-
     // 3. CHECK BOOKING AVAILABILITY
     public boolean checkAvailability(Booking booking)
             throws SQLException {
@@ -117,37 +91,79 @@ public class BookingService {
         );
     }
 
-    // 4. CREATE BOOKING (Syncs PARKINGBAY status to RESERVED)
-    public boolean createBooking(
-            Booking booking,
-            BigDecimal hourlyRate) throws SQLException {
+    public Optional<ParkingBay> suggestBay(int lotId, int vehicleId, Timestamp start, Timestamp end)
+            throws SQLException {
+        return preview(lotId, vehicleId, start, end).suggestedBay();
+    }
 
+    public Availability preview(int lotId, int vehicleId, Timestamp start, Timestamp end)
+            throws SQLException {
+        if (lotId <= 0 || vehicleId <= 0) {
+            throw new IllegalArgumentException("Lot and vehicle IDs must be positive.");
+        }
+        if (start == null || end == null || !start.before(end)) {
+            throw new IllegalArgumentException("End time must be after start time.");
+        }
+        var bayDAO = new ParkingBayDAO();
+        var ranks = new CustomHashMap<String, Integer>();
+        for (var candidate : bayDAO.getCompatibleBays(lotId, vehicleId)) {
+            ranks.put(candidate.bay().getBayNumber(), candidate.fitRank());
+        }
+        var startInstant = start.toInstant();
+        var endInstant = end.toInstant();
+        var schedules = new CustomHashMap<String, BookingIntervalTree>();
+
+        // Build a fresh scheduling index. The booking transaction validates the final choice again.
+        for (Booking booking : bookingDAO.getActiveBookingsForLot(lotId)) {
+            var schedule = schedules.get(booking.getBayNumber());
+            if (schedule == null) {
+                schedule = new BookingIntervalTree();
+                schedules.put(booking.getBayNumber(), schedule);
+            }
+            schedule.insert(new Interval(booking.getBookingID(),
+                    booking.getStartTime().toInstant(), booking.getEndTime().toInstant()));
+        }
+
+        var available = new ArrayList<SlotMinHeap.Candidate>();
+        var states = new ArrayList<BayAvailability>();
+        for (var bay : bayDAO.getBaysByLotId(lotId)) {
+            var schedule = schedules.get(bay.getBayNumber());
+            Integer rank = ranks.get(bay.getBayNumber());
+            boolean overlaps = schedule != null && schedule.hasOverlap(startInstant, endInstant, 0);
+            var state = new BayAvailability(bay, overlaps, rank != null);
+            states.add(state);
+            if (state.canBook()) available.add(new SlotMinHeap.Candidate(bay, rank));
+        }
+        states.sort(Comparator.comparing(state -> state.bay().getBayNumber()));
+        var suggestion = Optional.ofNullable(new SlotMinHeap(available).peek()).map(SlotMinHeap.Candidate::bay);
+        return new Availability(List.copyOf(states), suggestion);
+    }
+
+    public Booking reserveForCustomer(int userId, int vehicleId, int lotId, String bayNumber,
+                                      Timestamp start, Timestamp end) throws SQLException {
+        if (start == null || !start.toInstant().isAfter(Instant.now())) {
+            throw new IllegalArgumentException("Giờ bắt đầu phải ở tương lai.");
+        }
+        var booking = new Booking(0, start, end, null, null, null, userId, vehicleId, lotId, bayNumber);
+        if (!createBooking(booking)) throw new SQLException("Không thể lưu lượt đặt chỗ.");
+        return booking;
+    }
+
+    public boolean cancelForCustomer(int userId, int bookingId) throws SQLException {
+        if (userId <= 0 || bookingId <= 0) throw new IllegalArgumentException("Mã tài khoản hoặc lượt đặt không hợp lệ.");
+        return bookingDAO.cancelBookingForUser(bookingId, userId);
+    }
+
+    public List<Booking> customerHistory(int userId) throws SQLException {
+        var records = getBookingsByUserId(userId).toArray(Booking[]::new);
+        SortingAlgorithms.mergeSort(records, Comparator.comparing(Booking::getStartTime).reversed());
+        return List.of(records);
+    }
+
+    public boolean createBooking(Booking booking) throws SQLException {
         validateBooking(booking);
-
-        if (!checkAvailability(booking)) {
-            throw new IllegalArgumentException(
-                    "This parking bay is already booked "
-                    + "during the selected time.");
-        }
-
-        BigDecimal amount = calculateAmount(
-                booking.getStartTime(),
-                booking.getEndTime(),
-                hourlyRate
-        );
-
-        booking.setTotalAmount(amount);
         booking.setBookingStatus("PENDING");
-
-        boolean created = bookingDAO.insertBooking(booking);
-        if (created) {
-            parkingBayDAO.updateBayStatus(
-                    booking.getLotId(),
-                    booking.getBayNumber(),
-                    "RESERVED"
-            );
-        }
-        return created;
+        return bookingDAO.insertBooking(booking);
     }
 
     // 5. GET ALL BOOKINGS
@@ -190,83 +206,19 @@ public class BookingService {
         return bookingDAO.getBookingsByStatus(status);
     }
 
-    // 9. UPDATE BOOKING
-    public boolean updateBooking(
-            Booking booking,
-            BigDecimal hourlyRate) throws SQLException {
-
+    public boolean updateBooking(Booking booking) throws SQLException {
         validateBooking(booking);
-
         if (booking.getBookingID() <= 0) {
-            throw new IllegalArgumentException(
-                    "Invalid Booking ID.");
-        }
-
-        Booking existing = bookingDAO.getBookingById(
-                booking.getBookingID());
-
-        if (existing == null) {
-            throw new IllegalArgumentException(
-                    "Booking does not exist.");
-        }
-
-        if ("CANCELLED".equalsIgnoreCase(
-                existing.getBookingStatus())
-                || "COMPLETED".equalsIgnoreCase(
-                existing.getBookingStatus())) {
-
-            throw new IllegalArgumentException(
-                    "Cannot update a cancelled or completed booking.");
-        }
-
-        if (!checkAvailability(booking)) {
-            throw new IllegalArgumentException(
-                    "Parking bay is not available.");
-        }
-
-        booking.setTotalAmount(calculateAmount(
-                booking.getStartTime(),
-                booking.getEndTime(),
-                hourlyRate
-        ));
-        if (booking.getBookingStatus() == null
-                || booking.getBookingStatus().trim().isEmpty()) {
-            booking.setBookingStatus(existing.getBookingStatus());
+            throw new IllegalArgumentException("Invalid booking ID.");
         }
         return bookingDAO.updateBooking(booking);
     }
 
-    // 10. CANCEL BOOKING (Restores PARKINGBAY status to AVAILABLE)
-    public boolean cancelBooking(int bookingID)
-            throws SQLException {
-
-        Booking booking = bookingDAO.getBookingById(bookingID);
-
-        if (booking == null) {
-            throw new IllegalArgumentException(
-                    "Booking does not exist.");
+    public boolean cancelBooking(int bookingID) throws SQLException {
+        if (bookingID <= 0) {
+            throw new IllegalArgumentException("Invalid booking ID.");
         }
-
-        String status = booking.getBookingStatus();
-
-        if ("CANCELLED".equalsIgnoreCase(status)
-                || "COMPLETED".equalsIgnoreCase(status)
-                || "EXPIRED".equalsIgnoreCase(status)) {
-
-            throw new IllegalArgumentException(
-                    "This booking cannot be cancelled.");
-        }
-
-        boolean cancelled = bookingDAO.updateBookingStatus(
-                bookingID, "CANCELLED");
-        if (cancelled) {
-            parkingBayDAO.updateBayStatus(
-                    booking.getLotId(),
-                    booking.getBayNumber(),
-                    "AVAILABLE"
-            );
-        }
-        return cancelled;
+        return bookingDAO.cancelBooking(bookingID);
     }
 
     // 11. UPDATE BOOKING STATUS
@@ -282,7 +234,7 @@ public class BookingService {
         validateStatus(status);
 
         return bookingDAO.updateBookingStatus(
-                bookingID, status);
+                bookingID, status.toUpperCase(java.util.Locale.ROOT));
     }
 
     // 12. VALIDATE STATUS
@@ -293,7 +245,7 @@ public class BookingService {
                     "Booking status cannot be empty.");
         }
 
-        String value = status.toUpperCase();
+        String value = status.toUpperCase(java.util.Locale.ROOT);
 
         if (!value.equals("PENDING")
                 && !value.equals("CONFIRMED")
